@@ -1,0 +1,66 @@
+# Cloud Build pipeline for the Adaptive Retail Layout Co-pilot.
+#
+# Builds the container image (from the root Dockerfile), pushes it to Artifact
+# Registry, and deploys it to Cloud Run. Run from the repo root:
+#
+#   gcloud builds submit --config cloudbuild.yaml \
+#     --substitutions=_REGION=us-central1,_REPO=copilot,_SERVICE=retail-copilot,_SA_KEY_SECRET=gcp-sa-key
+#
+# Prerequisites (one-time): enable the Cloud Build, Cloud Run, Artifact Registry,
+# Vertex AI and Secret Manager APIs, create the Artifact Registry repo named by
+# _REPO, and store the SA key JSON in a Secret Manager secret named by
+# _SA_KEY_SECRET. See docs/DEPLOYMENT.md for the full walkthrough (the
+# deploy/deploy.ps1 / deploy/deploy.sh scripts do all of this for you).
+
+substitutions:
+  _REGION: us-central1
+  _REPO: copilot
+  _SERVICE: retail-copilot
+  _SA_KEY_SECRET: gcp-sa-key
+
+images:
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${BUILD_ID}"
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:latest"
+
+steps:
+  # 1. Build the image (mirrors the root Dockerfile / uvicorn entrypoint).
+  - name: gcr.io/cloud-builders/docker
+    id: build
+    args:
+      - build
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${BUILD_ID}"
+      - "-t"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:latest"
+      - "."
+
+  # 2. Push both tags to Artifact Registry.
+  - name: gcr.io/cloud-builders/docker
+    id: push
+    args:
+      - push
+      - "--all-tags"
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}"
+
+  # 3. Deploy to Cloud Run. The runtime service account supplies Vertex AI auth;
+  #    the SA key JSON is pulled from Secret Manager at startup (see SA_KEY_SECRET
+  #    in src/copilot/config.py) so no key file is baked into the image.
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    id: deploy
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - "${_SERVICE}"
+      - "--image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${BUILD_ID}"
+      - "--region=${_REGION}"
+      - "--platform=managed"
+      - "--allow-unauthenticated"
+      - "--port=8080"
+      - "--memory=2Gi"
+      - "--cpu=2"
+      - "--timeout=300"
+      - "--set-env-vars=GCP_PROJECT=${PROJECT_ID},GCP_LOCATION=${_REGION},USE_VERTEX=1,MARKET_MOCK=0,GEMINI_MODEL=gemini-2.5-flash,EMBEDDING_MODEL=text-embedding-004,SA_KEY_SECRET=${_SA_KEY_SECRET}"
+
+options:
+  logging: CLOUD_LOGGING_ONLY
